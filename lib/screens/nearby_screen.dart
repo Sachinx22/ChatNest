@@ -1,6 +1,23 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:http/http.dart' as http;
+import 'package:latlong2/latlong.dart';
 import 'package:url_launcher/url_launcher.dart';
+
+class _Place {
+  final String name;
+  final String subtitle;
+  final LatLng point;
+
+  const _Place({
+    required this.name,
+    required this.subtitle,
+    required this.point,
+  });
+}
 
 class NearbyScreen extends StatefulWidget {
   const NearbyScreen({super.key});
@@ -10,155 +27,359 @@ class NearbyScreen extends StatefulWidget {
 }
 
 class _NearbyScreenState extends State<NearbyScreen> {
-  Position? currentPosition;
+  // Used when location is blocked: KIIT, Bhubaneswar
+  static const LatLng defaultCenter = LatLng(20.3555, 85.8195);
+  static const int radiusMeters = 3000;
 
-  bool isLoading = false;
-  String locationMessage = 'Location not detected yet';
+  final MapController mapController = MapController();
+  final TextEditingController searchController = TextEditingController();
 
-  // Get current location
-  Future<void> getCurrentLocation() async {
+  bool mapReady = false;
+
+  LatLng? myPoint;
+  List<_Place> places = [];
+  _Place? selected;
+
+  bool isLocating = false;
+  bool isSearching = false;
+  String message = 'Location not detected yet';
+  String? activeCategory;
+
+  @override
+  void initState() {
+    super.initState();
+    locate();
+  }
+
+  @override
+  void dispose() {
+    searchController.dispose();
+    mapController.dispose();
+    super.dispose();
+  }
+
+  void moveTo(LatLng point, double zoom) {
+    if (mapReady) {
+      mapController.move(point, zoom);
+    }
+  }
+
+  void showSnack(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(text)),
+    );
+  }
+
+  // ---------------- LOCATION ----------------
+
+  Future<void> locate() async {
     setState(() {
-      isLoading = true;
-      locationMessage = 'Getting your location...';
+      isLocating = true;
+      message = 'Getting your location...';
     });
 
     try {
-      bool serviceEnabled =
-          await Geolocator.isLocationServiceEnabled();
-
-      if (!serviceEnabled) {
-        setState(() {
-          isLoading = false;
-          locationMessage =
-              'Please turn ON your location service.';
-        });
-
-        await Geolocator.openLocationSettings();
-        return;
-      }
-
-      LocationPermission permission =
-          await Geolocator.checkPermission();
+      LocationPermission permission = await Geolocator.checkPermission();
 
       if (permission == LocationPermission.denied) {
-        permission =
-            await Geolocator.requestPermission();
+        permission = await Geolocator.requestPermission();
       }
 
-      if (permission == LocationPermission.denied) {
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        if (!mounted) return;
         setState(() {
-          isLoading = false;
-          locationMessage =
-              'Location permission was denied.';
+          isLocating = false;
+          message =
+              'Location is blocked. Showing KIIT, Bhubaneswar instead. Allow location in your browser or phone settings to use your real position.';
         });
         return;
       }
 
-      if (permission == LocationPermission.deniedForever) {
-        setState(() {
-          isLoading = false;
-          locationMessage =
-              'Location permission is permanently denied.';
-        });
-
-        await Geolocator.openAppSettings();
-        return;
-      }
-
-      Position position =
-          await Geolocator.getCurrentPosition(
+      final position = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 20),
         ),
       );
 
+      final point = LatLng(position.latitude, position.longitude);
+
+      if (!mounted) return;
       setState(() {
-        currentPosition = position;
-        isLoading = false;
-        locationMessage =
-            'Your current location has been detected.';
+        myPoint = point;
+        isLocating = false;
+        message = 'Your current location has been detected.';
       });
-    } catch (e) {
+      moveTo(point, 15);
+    } catch (_) {
+      if (!mounted) return;
       setState(() {
-        isLoading = false;
-        locationMessage =
-            'Unable to get your location.';
+        isLocating = false;
+        message =
+            'Could not get your location. Showing KIIT, Bhubaneswar instead.';
       });
     }
   }
 
-  // Open Google Maps search
-  Future<void> openGoogleMapsSearch(
-    String searchText,
-  ) async {
-    if (currentPosition == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Please get your location first.',
-          ),
-        ),
-      );
+  LatLng get searchCenter => myPoint ?? defaultCenter;
+
+  // ---------------- SEARCH ANY PLACE (Nominatim) ----------------
+
+  Future<void> searchPlace(String query) async {
+    final text = query.trim();
+    if (text.isEmpty) {
+      showSnack('Please enter a place name.');
       return;
     }
 
-    final latitude = currentPosition!.latitude;
-    final longitude = currentPosition!.longitude;
+    FocusScope.of(context).unfocus();
 
-    final encodedSearch =
-        Uri.encodeComponent(searchText);
+    setState(() {
+      isSearching = true;
+      activeCategory = null;
+      selected = null;
+    });
 
-    final Uri mapsUrl = Uri.parse(
-      'https://www.google.com/maps/search/'
-      '?api=1'
-      '&query=$encodedSearch'
-      '&center=$latitude,$longitude',
+    try {
+      final uri = Uri.https('nominatim.openstreetmap.org', '/search', {
+        'q': text,
+        'format': 'json',
+        'limit': '10',
+      });
+
+      final response =
+          await http.get(uri).timeout(const Duration(seconds: 20));
+
+      if (response.statusCode != 200) {
+        throw Exception('Search failed');
+      }
+
+      final List data = jsonDecode(response.body) as List;
+
+      final found = data.map<_Place>((item) {
+        final full = (item['display_name'] ?? '').toString();
+        final parts = full.split(',');
+        return _Place(
+          name: parts.first.trim(),
+          subtitle: parts.skip(1).take(3).join(',').trim(),
+          point: LatLng(
+            double.parse(item['lat'].toString()),
+            double.parse(item['lon'].toString()),
+          ),
+        );
+      }).toList();
+
+      if (!mounted) return;
+      setState(() {
+        places = found;
+        isSearching = false;
+        message = found.isEmpty
+            ? 'No places found for "$text".'
+            : '${found.length} place(s) found for "$text".';
+      });
+
+      if (found.isNotEmpty) {
+        selectPlace(found.first);
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        isSearching = false;
+        message = 'Search failed. Check your internet and try again.';
+      });
+    }
+  }
+
+  // ---------------- NEARBY CATEGORIES (Overpass) ----------------
+
+  Future<void> searchCategory(String category, String amenityTypes) async {
+    if (category == 'KIIT Campuses') {
+      activeCategory = category;
+      searchController.text = 'KIIT Bhubaneswar';
+      await searchPlace('KIIT Bhubaneswar');
+      if (mounted) setState(() => activeCategory = category);
+      return;
+    }
+
+    FocusScope.of(context).unfocus();
+
+    setState(() {
+      isSearching = true;
+      activeCategory = category;
+      selected = null;
+      places = [];
+    });
+
+    final center = searchCenter;
+    final lat = center.latitude;
+    final lon = center.longitude;
+
+    final filter =
+        '["amenity"~"^($amenityTypes)\$"](around:$radiusMeters,$lat,$lon);';
+
+    final query = '[out:json][timeout:20];('
+        'node$filter'
+        'way$filter'
+        ');out center 60;';
+
+    try {
+      final response = await http
+          .post(
+            Uri.parse('https://overpass-api.de/api/interpreter'),
+            body: {'data': query},
+          )
+          .timeout(const Duration(seconds: 30));
+
+      if (response.statusCode != 200) {
+        throw Exception('Overpass error');
+      }
+
+      final Map<String, dynamic> data = jsonDecode(response.body);
+      final List elements = (data['elements'] ?? []) as List;
+
+      const distance = Distance();
+      final List<_Place> found = [];
+
+      for (final el in elements) {
+        final tags = (el['tags'] ?? {}) as Map;
+        final name = tags['name']?.toString();
+        if (name == null || name.isEmpty) continue;
+
+        final latValue = el['lat'] ?? el['center']?['lat'];
+        final lonValue = el['lon'] ?? el['center']?['lon'];
+        if (latValue == null || lonValue == null) continue;
+
+        final point = LatLng(
+          (latValue as num).toDouble(),
+          (lonValue as num).toDouble(),
+        );
+
+        final meters = distance.as(LengthUnit.Meter, center, point);
+        final km = (meters / 1000).toStringAsFixed(1);
+        final type = (tags['amenity'] ?? '').toString().replaceAll('_', ' ');
+
+        found.add(_Place(
+          name: name,
+          subtitle: '$km km away  •  $type',
+          point: point,
+        ));
+      }
+
+      found.sort((a, b) => distance
+          .as(LengthUnit.Meter, center, a.point)
+          .compareTo(distance.as(LengthUnit.Meter, center, b.point)));
+
+      if (!mounted) return;
+      setState(() {
+        places = found.take(30).toList();
+        isSearching = false;
+        message = found.isEmpty
+            ? 'No $category found within ${radiusMeters ~/ 1000} km.'
+            : '${places.length} $category found near you.';
+      });
+
+      if (places.isNotEmpty) {
+        moveTo(center, 14);
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        isSearching = false;
+        message =
+            'Could not load $category. The free map server may be busy, please try again in a moment.';
+      });
+    }
+  }
+
+  // ---------------- SELECT / DIRECTIONS ----------------
+
+  void selectPlace(_Place place) {
+    setState(() {
+      selected = place;
+    });
+    moveTo(place.point, 16);
+  }
+
+  Future<void> openDirections(_Place place) async {
+    final uri = Uri.parse(
+      'https://www.google.com/maps/dir/?api=1'
+      '&destination=${place.point.latitude},${place.point.longitude}',
     );
 
     try {
-      final bool opened = await launchUrl(
-        mapsUrl,
-        mode: LaunchMode.externalApplication,
-      );
-
-      if (!opened) {
-        throw Exception(
-          'Unable to open Google Maps',
-        );
-      }
-    } catch (e) {
-      if (!mounted) return;
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Could not open Google Maps.',
-          ),
-        ),
-      );
+      final opened =
+          await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!opened) throw Exception('Could not open');
+    } catch (_) {
+      showSnack('Could not open directions.');
     }
   }
 
-  // Open category search screen
-  void openCategory(String category) {
-    if (currentPosition == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Please get your location first.',
+  // ---------------- UI ----------------
+
+  List<Marker> buildMarkers() {
+    final markers = <Marker>[];
+
+    for (final place in places) {
+      final isSelected = identical(place, selected);
+      markers.add(
+        Marker(
+          point: place.point,
+          width: 44,
+          height: 44,
+          child: GestureDetector(
+            onTap: () => selectPlace(place),
+            child: Icon(
+              Icons.location_on,
+              size: isSelected ? 44 : 34,
+              color: isSelected ? Colors.green.shade800 : Colors.red,
+            ),
           ),
         ),
       );
-      return;
     }
 
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (context) => CategorySearchScreen(
-          category: category,
-          currentPosition: currentPosition!,
+    if (myPoint != null) {
+      markers.add(
+        Marker(
+          point: myPoint!,
+          width: 28,
+          height: 28,
+          child: Container(
+            decoration: BoxDecoration(
+              color: Colors.blue,
+              shape: BoxShape.circle,
+              border: Border.all(color: Colors.white, width: 3),
+            ),
+          ),
         ),
+      );
+    }
+
+    return markers;
+  }
+
+  Widget categoryChip({
+    required IconData icon,
+    required String title,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    final bool active = activeCategory == title;
+
+    return Padding(
+      padding: const EdgeInsets.only(right: 10),
+      child: ActionChip(
+        avatar: Icon(icon, color: active ? Colors.white : color, size: 18),
+        label: Text(
+          title,
+          style: TextStyle(color: active ? Colors.white : null),
+        ),
+        backgroundColor: active ? color : color.withValues(alpha: 0.12),
+        side: BorderSide.none,
+        onPressed: isSearching ? null : onTap,
       ),
     );
   }
@@ -169,768 +390,228 @@ class _NearbyScreenState extends State<NearbyScreen> {
       appBar: AppBar(
         title: const Text(
           'Nearby',
-          style: TextStyle(
-            fontWeight: FontWeight.bold,
-          ),
+          style: TextStyle(fontWeight: FontWeight.bold),
         ),
         centerTitle: true,
       ),
-
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(20),
-
-        child: Column(
-          crossAxisAlignment:
-              CrossAxisAlignment.stretch,
-          children: [
-            // Header
-            Container(
-              padding: const EdgeInsets.all(22),
-
-              decoration: BoxDecoration(
-                color: Colors.green.shade50,
-                borderRadius:
-                    BorderRadius.circular(22),
-              ),
-
-              child: Column(
-                children: [
-                  Container(
-                    height: 85,
-                    width: 85,
-
-                    decoration:
-                        const BoxDecoration(
-                      color: Colors.green,
-                      shape: BoxShape.circle,
-                    ),
-
-                    child: const Icon(
-                      Icons.location_on,
-                      color: Colors.white,
-                      size: 50,
-                    ),
-                  ),
-
-                  const SizedBox(height: 18),
-
-                  const Text(
-                    'Explore Nearby',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 25,
-                      fontWeight:
-                          FontWeight.bold,
-                    ),
-                  ),
-
-                  const SizedBox(height: 8),
-
-                  Text(
-                    'Find hospitals, colleges, '
-                    'food shops and other places near you.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 15,
-                      color:
-                          Colors.grey.shade700,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-
-            const SizedBox(height: 25),
-
-            // Location status
-            Container(
-              padding: const EdgeInsets.all(18),
-
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius:
-                    BorderRadius.circular(18),
-
-                border: Border.all(
-                  color: Colors.grey.shade300,
-                ),
-              ),
-
-              child: Row(
-                children: [
-                  Icon(
-                    currentPosition != null
-                        ? Icons.check_circle
-                        : Icons.location_searching,
-                    color:
-                        currentPosition != null
-                            ? Colors.green
-                            : Colors.orange,
-                    size: 30,
-                  ),
-
-                  const SizedBox(width: 15),
-
-                  Expanded(
-                    child: Text(
-                      locationMessage,
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight:
-                            FontWeight.w500,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-
-            const SizedBox(height: 20),
-
-            // Get location button
-            SizedBox(
-              height: 55,
-
-              child: ElevatedButton.icon(
-                onPressed:
-                    isLoading
-                        ? null
-                        : getCurrentLocation,
-
-                icon: isLoading
-                    ? const SizedBox(
-                        height: 20,
-                        width: 20,
-                        child:
-                            CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
-                      )
-                    : const Icon(
-                        Icons.my_location,
-                      ),
-
-                label: Text(
-                  isLoading
-                      ? 'Getting Location...'
-                      : currentPosition == null
-                          ? 'Get My Location'
-                          : 'Update My Location',
-                ),
-
-                style:
-                    ElevatedButton.styleFrom(
-                  backgroundColor:
-                      Colors.green,
-                  foregroundColor:
-                      Colors.white,
-
-                  shape:
-                      RoundedRectangleBorder(
-                    borderRadius:
-                        BorderRadius.circular(
-                      18,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-
-            const SizedBox(height: 30),
-
-            const Text(
-              'What are you looking for?',
-              style: TextStyle(
-                fontSize: 21,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-
-            const SizedBox(height: 8),
-
-            Text(
-              'Select a category to search nearby places.',
-              style: TextStyle(
-                color: Colors.grey.shade600,
-              ),
-            ),
-
-            const SizedBox(height: 18),
-
-            // Hospitals
-            categoryCard(
-              icon: Icons.local_hospital,
-              title: 'Hospitals',
-              subtitle: 'Search nearby hospitals',
-              color: Colors.red,
-              onTap: () {
-                openCategory('Hospitals');
-              },
-            ),
-
-            const SizedBox(height: 12),
-
-            // Colleges
-            categoryCard(
-              icon: Icons.school,
-              title: 'Colleges',
-              subtitle: 'Search nearby colleges',
-              color: Colors.blue,
-              onTap: () {
-                openCategory('Colleges');
-              },
-            ),
-
-            const SizedBox(height: 12),
-
-            // Food
-            categoryCard(
-              icon: Icons.restaurant,
-              title: 'Food Shops',
-              subtitle: 'Search restaurants and food',
-              color: Colors.orange,
-              onTap: () {
-                openCategory('Food Shops');
-              },
-            ),
-
-            const SizedBox(height: 12),
-
-            // KIIT
-            categoryCard(
-              icon: Icons.location_city,
-              title: 'KIIT Campuses',
-              subtitle: 'Search KIIT campuses',
-              color: Colors.purple,
-              onTap: () {
-                openCategory('KIIT Campuses');
-              },
-            ),
-
-            const SizedBox(height: 12),
-
-            // All places
-            categoryCard(
-              icon: Icons.explore,
-              title: 'All Places',
-              subtitle: 'Search places near you',
-              color: Colors.green,
-              onTap: () {
-                openCategory('All Places');
-              },
-            ),
-
-            const SizedBox(height: 25),
-
-            Container(
-              padding: const EdgeInsets.all(18),
-
-              decoration: BoxDecoration(
-                color: Colors.grey.shade100,
-                borderRadius:
-                    BorderRadius.circular(18),
-              ),
-
-              child: const Row(
-                crossAxisAlignment:
-                    CrossAxisAlignment.start,
-                children: [
-                  Icon(
-                    Icons.info_outline,
-                    color: Colors.blue,
-                  ),
-
-                  SizedBox(width: 12),
-
-                  Expanded(
-                    child: Text(
-                      'Your current location is used '
-                      'to search nearby places. '
-                      'Google Maps will handle the '
-                      'actual route and navigation.',
-                      style: TextStyle(
-                        fontSize: 14,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  // Category card
-  Widget categoryCard({
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    required Color color,
-    required VoidCallback onTap,
-  }) {
-    return InkWell(
-      onTap: onTap,
-
-      borderRadius:
-          BorderRadius.circular(18),
-
-      child: Container(
-        padding: const EdgeInsets.all(18),
-
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius:
-              BorderRadius.circular(18),
-
-          border: Border.all(
-            color: Colors.grey.shade300,
-          ),
-        ),
-
-        child: Row(
-          children: [
-            Container(
-              height: 55,
-              width: 55,
-
-              decoration: BoxDecoration(
-                color:
-                    color.withOpacity(0.12),
-                borderRadius:
-                    BorderRadius.circular(15),
-              ),
-
-              child: Icon(
-                icon,
-                color: color,
-                size: 30,
-              ),
-            ),
-
-            const SizedBox(width: 15),
-
-            Expanded(
-              child: Column(
-                crossAxisAlignment:
-                    CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: const TextStyle(
-                      fontSize: 17,
-                      fontWeight:
-                          FontWeight.bold,
-                    ),
-                  ),
-
-                  const SizedBox(height: 4),
-
-                  Text(
-                    subtitle,
-                    style: TextStyle(
-                      fontSize: 13,
-                      color:
-                          Colors.grey.shade600,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-
-            const Icon(
-              Icons.arrow_forward_ios,
-              size: 18,
-              color: Colors.grey,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-// =====================================================
-// CATEGORY SEARCH SCREEN
-// =====================================================
-
-class CategorySearchScreen extends StatefulWidget {
-  final String category;
-  final Position currentPosition;
-
-  const CategorySearchScreen({
-    super.key,
-    required this.category,
-    required this.currentPosition,
-  });
-
-  @override
-  State<CategorySearchScreen> createState() =>
-      _CategorySearchScreenState();
-}
-
-class _CategorySearchScreenState
-    extends State<CategorySearchScreen> {
-  late TextEditingController searchController;
-
-  late String hintText;
-
-  @override
-  void initState() {
-    super.initState();
-
-    searchController =
-        TextEditingController();
-
-    if (widget.category == 'Hospitals') {
-      hintText =
-          'Search hospital name...';
-    } else if (widget.category == 'Colleges') {
-      hintText =
-          'Search college name...';
-    } else if (widget.category == 'Food Shops') {
-      hintText =
-          'Search restaurant or food shop...';
-    } else if (widget.category ==
-        'KIIT Campuses') {
-      hintText =
-          'Search KIIT campus...';
-    } else {
-      hintText =
-          'Search any place...';
-    }
-  }
-
-  @override
-  void dispose() {
-    searchController.dispose();
-    super.dispose();
-  }
-
-  // Search in Google Maps
-  Future<void> searchPlace() async {
-    String searchText =
-        searchController.text.trim();
-
-    if (searchText.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Please enter a place name.',
-          ),
-        ),
-      );
-      return;
-    }
-
-    final latitude =
-        widget.currentPosition.latitude;
-
-    final longitude =
-        widget.currentPosition.longitude;
-
-    final encodedSearch =
-        Uri.encodeComponent(searchText);
-
-    final Uri mapsUrl = Uri.parse(
-      'https://www.google.com/maps/search/'
-      '?api=1'
-      '&query=$encodedSearch'
-      '&center=$latitude,$longitude',
-    );
-
-    try {
-      final bool opened = await launchUrl(
-        mapsUrl,
-        mode: LaunchMode.externalApplication,
-      );
-
-      if (!opened) {
-        throw Exception(
-          'Could not open Google Maps',
-        );
-      }
-    } catch (e) {
-      if (!mounted) return;
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Could not open Google Maps.',
-          ),
-        ),
-      );
-    }
-  }
-
-  // Search nearby category
-  Future<void> searchNearbyCategory() async {
-    String categorySearch;
-
-    if (widget.category == 'Hospitals') {
-      categorySearch =
-          'hospitals near me';
-    } else if (widget.category == 'Colleges') {
-      categorySearch =
-          'colleges near me';
-    } else if (widget.category == 'Food Shops') {
-      categorySearch =
-          'restaurants near me';
-    } else if (widget.category ==
-        'KIIT Campuses') {
-      categorySearch =
-          'KIIT campuses Bhubaneswar';
-    } else {
-      categorySearch =
-          'places near me';
-    }
-
-    searchController.text =
-        categorySearch;
-
-    await searchPlace();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          widget.category,
-          style: const TextStyle(
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-      ),
-
-      body: Padding(
-        padding: const EdgeInsets.all(20),
-
-        child: Column(
-          crossAxisAlignment:
-              CrossAxisAlignment.stretch,
-
-          children: [
-            // Search title
-            Text(
-              'Search ${widget.category}',
-              style: const TextStyle(
-                fontSize: 24,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-
-            const SizedBox(height: 8),
-
-            Text(
-              'Enter the name of the place you want '
-              'to find.',
-              style: TextStyle(
-                color: Colors.grey.shade600,
-              ),
-            ),
-
-            const SizedBox(height: 20),
-
-            // Search box
-            TextField(
+      body: Column(
+        children: [
+          // Search box
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+            child: TextField(
               controller: searchController,
-
-              textInputAction:
-                  TextInputAction.search,
-
-              onSubmitted: (_) {
-                searchPlace();
-              },
-
+              textInputAction: TextInputAction.search,
+              onSubmitted: searchPlace,
               decoration: InputDecoration(
-                hintText: hintText,
-
-                prefixIcon: const Icon(
-                  Icons.search,
-                ),
-
+                hintText: 'Search any place...',
+                prefixIcon: const Icon(Icons.search),
                 suffixIcon: IconButton(
-                  icon: const Icon(
-                    Icons.clear,
-                  ),
-
-                  onPressed: () {
-                    searchController.clear();
-                  },
+                  icon: const Icon(Icons.arrow_forward),
+                  onPressed: isSearching
+                      ? null
+                      : () => searchPlace(searchController.text),
                 ),
-
                 border: OutlineInputBorder(
-                  borderRadius:
-                      BorderRadius.circular(16),
-                ),
-
-                enabledBorder:
-                    OutlineInputBorder(
-                  borderRadius:
-                      BorderRadius.circular(16),
-                  borderSide: BorderSide(
-                    color:
-                        Colors.grey.shade300,
-                  ),
+                  borderRadius: BorderRadius.circular(16),
                 ),
               ),
             ),
+          ),
 
-            const SizedBox(height: 15),
-
-            // Search button
-            SizedBox(
-              height: 55,
-
-              child: ElevatedButton.icon(
-                onPressed: searchPlace,
-
-                icon: const Icon(
-                  Icons.search,
+          // Category chips
+          SizedBox(
+            height: 46,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              children: [
+                categoryChip(
+                  icon: Icons.local_hospital,
+                  title: 'Hospitals',
+                  color: Colors.red,
+                  onTap: () => searchCategory('Hospitals', 'hospital|clinic'),
                 ),
-
-                label: const Text(
-                  'Search Place',
-                  style: TextStyle(
-                    fontSize: 16,
+                categoryChip(
+                  icon: Icons.school,
+                  title: 'Colleges',
+                  color: Colors.blue,
+                  onTap: () =>
+                      searchCategory('Colleges', 'college|university'),
+                ),
+                categoryChip(
+                  icon: Icons.restaurant,
+                  title: 'Food Shops',
+                  color: Colors.orange,
+                  onTap: () => searchCategory(
+                    'Food Shops',
+                    'restaurant|cafe|fast_food|food_court',
                   ),
                 ),
+                categoryChip(
+                  icon: Icons.location_city,
+                  title: 'KIIT Campuses',
+                  color: Colors.purple,
+                  onTap: () => searchCategory('KIIT Campuses', ''),
+                ),
+                categoryChip(
+                  icon: Icons.explore,
+                  title: 'All Places',
+                  color: Colors.green,
+                  onTap: () => searchCategory(
+                    'All Places',
+                    'hospital|clinic|college|university|school|restaurant|cafe|pharmacy|bank|atm|fuel|place_of_worship',
+                  ),
+                ),
+              ],
+            ),
+          ),
 
-                style:
-                    ElevatedButton.styleFrom(
-                  backgroundColor:
-                      Colors.green,
-                  foregroundColor:
-                      Colors.white,
-
-                  shape:
-                      RoundedRectangleBorder(
-                    borderRadius:
-                        BorderRadius.circular(
-                      16,
+          // Map
+          Expanded(
+            flex: 5,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(20),
+                child: Stack(
+                  children: [
+                    FlutterMap(
+                      mapController: mapController,
+                      options: MapOptions(
+                        initialCenter: searchCenter,
+                        initialZoom: 14,
+                        onMapReady: () {
+                          mapReady = true;
+                          if (myPoint != null) moveTo(myPoint!, 15);
+                        },
+                      ),
+                      children: [
+                        TileLayer(
+                          urlTemplate:
+                              'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                          userAgentPackageName: 'com.example.chat_nest',
+                        ),
+                        MarkerLayer(markers: buildMarkers()),
+                        const RichAttributionWidget(
+                          attributions: [
+                            TextSourceAttribution(
+                              'OpenStreetMap contributors',
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
-                  ),
-                ),
-              ),
-            ),
-
-            const SizedBox(height: 15),
-
-            // Nearby category button
-            SizedBox(
-              height: 55,
-
-              child: OutlinedButton.icon(
-                onPressed:
-                    searchNearbyCategory,
-
-                icon: const Icon(
-                  Icons.my_location,
-                ),
-
-                label: Text(
-                  'Find Nearby ${widget.category}',
-                  style: const TextStyle(
-                    fontSize: 15,
-                  ),
-                ),
-
-                style:
-                    OutlinedButton.styleFrom(
-                  shape:
-                      RoundedRectangleBorder(
-                    borderRadius:
-                        BorderRadius.circular(
-                      16,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-
-            const SizedBox(height: 30),
-
-            // Location information
-            Container(
-              padding: const EdgeInsets.all(18),
-
-              decoration: BoxDecoration(
-                color: Colors.blue.shade50,
-                borderRadius:
-                    BorderRadius.circular(18),
-              ),
-
-              child: Row(
-                children: [
-                  const Icon(
-                    Icons.location_on,
-                    color: Colors.blue,
-                    size: 30,
-                  ),
-
-                  const SizedBox(width: 12),
-
-                  Expanded(
-                    child: Text(
-                      'Searching around your current '
-                      'location:\n'
-                      '${widget.currentPosition.latitude.toStringAsFixed(5)}, '
-                      '${widget.currentPosition.longitude.toStringAsFixed(5)}',
-                      style: const TextStyle(
-                        fontSize: 14,
+                    Positioned(
+                      right: 12,
+                      top: 12,
+                      child: FloatingActionButton.small(
+                        heroTag: 'nearby_my_location',
+                        backgroundColor: Colors.green,
+                        foregroundColor: Colors.white,
+                        onPressed: isLocating ? null : locate,
+                        child: isLocating
+                            ? const SizedBox(
+                                height: 18,
+                                width: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(Icons.my_location),
                       ),
                     ),
-                  ),
-                ],
+                    if (isSearching)
+                      const Positioned(
+                        left: 0,
+                        right: 0,
+                        top: 0,
+                        child: LinearProgressIndicator(),
+                      ),
+                  ],
+                ),
               ),
             ),
+          ),
 
-            const SizedBox(height: 25),
-
-            // Information
-            Container(
-              padding: const EdgeInsets.all(18),
-
-              decoration: BoxDecoration(
-                color: Colors.grey.shade100,
-                borderRadius:
-                    BorderRadius.circular(18),
-              ),
-
-              child: const Column(
-                crossAxisAlignment:
-                    CrossAxisAlignment.start,
-
-                children: [
-                  Text(
-                    'How it works',
-                    style: TextStyle(
-                      fontWeight:
-                          FontWeight.bold,
-                      fontSize: 17,
-                    ),
+          // Status line
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(
+              children: [
+                Icon(
+                  myPoint != null
+                      ? Icons.check_circle
+                      : Icons.location_searching,
+                  color: myPoint != null ? Colors.green : Colors.orange,
+                  size: 20,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    message,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 13),
                   ),
-
-                  SizedBox(height: 10),
-
-                  Text(
-                    '1. Enter a place name.\n'
-                    '2. ChatNest uses your current location.\n'
-                    '3. Google Maps shows the matching place.\n'
-                    '4. Google Maps can then show the route.',
-                    style: TextStyle(
-                      height: 1.6,
-                      fontSize: 14,
-                    ),
-                  ),
-                ],
-              ),
+                ),
+              ],
             ),
-          ],
-        ),
+          ),
+
+          // Results list
+          Expanded(
+            flex: 4,
+            child: places.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Text(
+                        'Search a place or pick a category above.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.grey.shade600),
+                      ),
+                    ),
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.only(top: 6, bottom: 12),
+                    itemCount: places.length,
+                    itemBuilder: (context, index) {
+                      final place = places[index];
+                      final bool isSelected = identical(place, selected);
+
+                      return ListTile(
+                        selected: isSelected,
+                        selectedTileColor: Colors.green.shade50,
+                        leading: const CircleAvatar(
+                          backgroundColor: Color(0xFFE8F5E9),
+                          child: Icon(Icons.place, color: Colors.green),
+                        ),
+                        title: Text(
+                          place.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style:
+                              const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                        subtitle: Text(
+                          place.subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: IconButton(
+                          tooltip: 'Directions',
+                          icon: const Icon(Icons.directions),
+                          color: Colors.green,
+                          onPressed: () => openDirections(place),
+                        ),
+                        onTap: () => selectPlace(place),
+                      );
+                    },
+                  ),
+          ),
+        ],
       ),
     );
   }

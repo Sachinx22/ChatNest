@@ -1,13 +1,13 @@
 {
   "project_info": {
-    "project_number": "103335041156",
-    "project_id": "chatnest-380c2",
-    "storage_bucket": "chatnest-380c2.firebasestorage.app"
+    "project_number": "648881245834",
+    "project_id": "chatnest-8a1e0",
+    "storage_bucket": "chatnest-8a1e0.firebasestorage.app"
   },
   "client": [
     {
       "client_info": {
-        "mobilesdk_app_id": "1:103335041156:android:6c49dc16a8d50754468ad1",
+        "mobilesdk_app_id": "1:648881245834:android:b574fb2ed6b38daccae773",
         "android_client_info": {
           "package_name": "com.example.chat_nest"
         }
@@ -15,7 +15,7 @@
       "oauth_client": [],
       "api_key": [
         {
-          "current_key": "AIzaSyD381hS_-aa-b7tmrtd4s8eGOLVxDmK8z4"
+          "current_key": "AIzaSyCjhtD-GYPGz-U5cbuuiuwCpMZLKZk--h4"
         }
       ],
       "services": {

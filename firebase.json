@@ -1,1 +1,36 @@
-{"flutter":{"platforms":{"android":{"default":{"projectId":"chatnest-380c2","appId":"1:103335041156:android:6c49dc16a8d50754468ad1","fileOutput":"android/app/google-services.json"}},"dart":{"lib/firebase_options.dart":{"projectId":"chatnest-380c2","configurations":{"android":"1:103335041156:android:6c49dc16a8d50754468ad1","ios":"1:103335041156:ios:6cf3481f070c220a468ad1","macos":"1:103335041156:ios:6cf3481f070c220a468ad1","web":"1:103335041156:web:c8a9736e5973a6dd468ad1","windows":"1:103335041156:web:40ff13388abdc02c468ad1"}}}}}}
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "chatnest-8a1e0",
+          "appId": "1:648881245834:android:b574fb2ed6b38daccae773",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "chatnest-8a1e0",
+          "configurations": {
+            "android": "1:648881245834:android:b574fb2ed6b38daccae773",
+            "web": "1:648881245834:web:b9677011f6f9b1eacae773"
+          }
+        }
+      }
+    }
+  },
+  "hosting": {
+    "public": "build/web",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "rewrites": [
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ]
+  }
+}

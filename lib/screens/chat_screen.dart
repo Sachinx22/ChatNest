@@ -1,14 +1,19 @@
-import 'dart:async';
-
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../service/presence_service.dart';
+
+
 class ChatScreen extends StatefulWidget {
   final String userName;
+  final String? otherUid;
 
   const ChatScreen({
     super.key,
     required this.userName,
+    this.otherUid,
   });
 
   @override
@@ -16,58 +21,153 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> {
-  final TextEditingController messageController =
-      TextEditingController();
+  final TextEditingController messageController = TextEditingController();
+  final ScrollController scrollController = ScrollController();
 
-  final ScrollController scrollController =
-      ScrollController();
+  final User? me = FirebaseAuth.instance.currentUser;
 
   String? replyingTo;
-  int? editingIndex;
+  String? replyingToId;
+  DocumentSnapshot<Map<String, dynamic>>? editingDoc;
 
-  bool isTyping = false;
+  int lastCount = 0;
+  final Set<String> markedRead = {};
 
-  // ------------------------------------------------------------
-  // SAMPLE CONVERSATION
-  // ------------------------------------------------------------
+  late final String chatId;
+  late final DocumentReference<Map<String, dynamic>> chatRef;
 
-  late List<Map<String, dynamic>> messages;
+  bool get isReal => widget.otherUid != null && me != null;
 
   @override
   void initState() {
     super.initState();
-
-    messages = [
-      {
-        'message': 'Hey! How are you?',
-        'isMe': false,
-        'time': '10:30 AM',
-        'status': 'read',
-      },
-      {
-        'message': 'I am good! How about you?',
-        'isMe': true,
-        'time': '10:31 AM',
-        'status': 'read',
-      },
-      {
-        'message': 'I am doing great! 😊',
-        'isMe': false,
-        'time': '10:32 AM',
-        'status': 'read',
-      },
-      {
-        'message': 'Are you free today?',
-        'isMe': false,
-        'time': '10:35 AM',
-        'status': 'read',
-      },
-    ];
+    if (isReal) {
+      final ids = [me!.uid, widget.otherUid!]..sort();
+      chatId = ids.join('_');
+      chatRef = FirebaseFirestore.instance.collection('chats').doc(chatId);
+      clearUnread();
+    }
   }
 
-  // ------------------------------------------------------------
-  // VOICE CALL
-  // ------------------------------------------------------------
+  // Reset my unread counter when I open the chat
+  Future<void> clearUnread() async {
+    try {
+      await chatRef.update({'unread.${me!.uid}': 0});
+    } catch (_) {
+      // Chat does not exist yet, nothing to clear
+    }
+  }
+
+  String formatTime(Timestamp? ts) {
+    final d = (ts ?? Timestamp.now()).toDate();
+    final hour12 = d.hour % 12 == 0 ? 12 : d.hour % 12;
+    final minute = d.minute.toString().padLeft(2, '0');
+    final period = d.hour >= 12 ? 'PM' : 'AM';
+    return '$hour12:$minute $period';
+  }
+
+  void showMessage(String text) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  // ---------------- SEND / EDIT ----------------
+
+  Future<void> sendMessage() async {
+    final String text = messageController.text.trim();
+    if (text.isEmpty || !isReal) return;
+
+    try {
+      // Editing an existing message
+      if (editingDoc != null) {
+        final doc = editingDoc!;
+        setState(() => editingDoc = null);
+        messageController.clear();
+        await doc.reference.update({'text': text, 'edited': true});
+        return;
+      }
+
+      final String? replyText = replyingTo;
+      final String? replyId = replyingToId;
+
+      setState(() {
+        replyingTo = null;
+        replyingToId = null;
+      });
+      messageController.clear();
+
+      final myName = (me!.displayName ?? '').isNotEmpty
+          ? me!.displayName!
+          : (me!.email ?? 'User');
+
+      final msgRef = chatRef.collection('messages').doc();
+      final batch = FirebaseFirestore.instance.batch();
+
+      batch.set(
+        chatRef,
+        {
+          'chatId': chatId,
+          'participants': [me!.uid, widget.otherUid],
+          'names': {me!.uid: myName, widget.otherUid!: widget.userName},
+          'lastMessage': text,
+          'lastMessageTime': FieldValue.serverTimestamp(),
+          'lastSenderId': me!.uid,
+          'unread': {widget.otherUid!: FieldValue.increment(1)},
+        },
+        SetOptions(merge: true),
+      );
+
+      batch.set(msgRef, {
+        'messageId': msgRef.id,
+        'senderId': me!.uid,
+        'receiverId': widget.otherUid,
+        'text': text,
+        'timestamp': FieldValue.serverTimestamp(),
+        'messageType': 'text',
+        'isRead': false,
+        'replyToMessageId': replyId,
+        'replyToText': replyText,
+        'edited': false,
+        'deleted': false,
+      });
+
+      await batch.commit();
+    } on FirebaseException catch (e) {
+      if (!mounted) return;
+      showMessage('Could not send: ${e.message ?? e.code}');
+    }
+  }
+
+  // Mark the other person's messages as read
+  void markMessagesRead(List<QueryDocumentSnapshot<Map<String, dynamic>>> docs) {
+    final unread = docs.where((d) {
+      final data = d.data();
+      return data['senderId'] != me!.uid &&
+          data['isRead'] != true &&
+          !markedRead.contains(d.id);
+    }).toList();
+
+    if (unread.isEmpty) return;
+
+    final batch = FirebaseFirestore.instance.batch();
+    for (final d in unread) {
+      markedRead.add(d.id);
+      batch.update(d.reference, {'isRead': true});
+    }
+    batch.commit().then((_) => clearUnread()).catchError((_) {});
+  }
+
+  void scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!scrollController.hasClients) return;
+      scrollController.animateTo(
+        scrollController.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOut,
+      );
+    });
+  }
+
+  // ---------------- CALLS (UI only) ----------------
 
   void startVoiceCall() {
     showDialog(
@@ -78,52 +178,23 @@ class _ChatScreenState extends State<ChatScreen> {
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const CircleAvatar(
-                radius: 45,
-                child: Icon(
-                  Icons.person,
-                  size: 50,
-                ),
-              ),
-
+              const CircleAvatar(radius: 45, child: Icon(Icons.person, size: 50)),
               const SizedBox(height: 20),
-
-              Text(
-                widget.userName,
-                style: const TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-
+              Text(widget.userName,
+                  style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
               const SizedBox(height: 8),
-
-              const Text(
-                'Calling...',
-                style: TextStyle(
-                  color: Colors.grey,
-                  fontSize: 16,
-                ),
-              ),
-
+              const Text('Calling...',
+                  style: TextStyle(color: Colors.grey, fontSize: 16)),
               const SizedBox(height: 25),
-
               CircleAvatar(
                 radius: 30,
                 backgroundColor: Colors.red,
                 child: IconButton(
-                  onPressed: () {
-                    Navigator.pop(dialogContext);
-                  },
-                  icon: const Icon(
-                    Icons.call_end,
-                    color: Colors.white,
-                  ),
+                  onPressed: () => Navigator.pop(dialogContext),
+                  icon: const Icon(Icons.call_end, color: Colors.white),
                 ),
               ),
-
               const SizedBox(height: 8),
-
               const Text('End Call'),
             ],
           ),
@@ -131,10 +202,6 @@ class _ChatScreenState extends State<ChatScreen> {
       },
     );
   }
-
-  // ------------------------------------------------------------
-  // VIDEO CALL
-  // ------------------------------------------------------------
 
   void startVideoCall() {
     showDialog(
@@ -150,56 +217,28 @@ class _ChatScreenState extends State<ChatScreen> {
                 width: double.infinity,
                 decoration: BoxDecoration(
                   color: Colors.black87,
-                  borderRadius:
-                      BorderRadius.circular(15),
+                  borderRadius: BorderRadius.circular(15),
                 ),
                 child: const Center(
-                  child: Icon(
-                    Icons.videocam,
-                    color: Colors.white,
-                    size: 70,
-                  ),
+                  child: Icon(Icons.videocam, color: Colors.white, size: 70),
                 ),
               ),
-
               const SizedBox(height: 20),
-
-              Text(
-                widget.userName,
-                style: const TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-
+              Text(widget.userName,
+                  style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
               const SizedBox(height: 8),
-
-              const Text(
-                'Starting video call...',
-                style: TextStyle(
-                  color: Colors.grey,
-                  fontSize: 16,
-                ),
-              ),
-
+              const Text('Starting video call...',
+                  style: TextStyle(color: Colors.grey, fontSize: 16)),
               const SizedBox(height: 25),
-
               CircleAvatar(
                 radius: 30,
                 backgroundColor: Colors.red,
                 child: IconButton(
-                  onPressed: () {
-                    Navigator.pop(dialogContext);
-                  },
-                  icon: const Icon(
-                    Icons.call_end,
-                    color: Colors.white,
-                  ),
+                  onPressed: () => Navigator.pop(dialogContext),
+                  icon: const Icon(Icons.call_end, color: Colors.white),
                 ),
               ),
-
               const SizedBox(height: 8),
-
               const Text('End Call'),
             ],
           ),
@@ -208,250 +247,15 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  // ------------------------------------------------------------
-  // SEND MESSAGE
-  // ------------------------------------------------------------
+  // ---------------- MESSAGE OPTIONS ----------------
 
-  void sendMessage() {
-    final String message =
-        messageController.text.trim();
+  void showMessageOptions(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
+    final data = doc.data();
+    final bool isMine = data['senderId'] == me!.uid;
+    final bool deleted = data['deleted'] == true;
+    final String text = (data['text'] ?? '').toString();
 
-    if (message.isEmpty) {
-      return;
-    }
-
-    // ----------------------------------------------------------
-    // EDIT EXISTING MESSAGE
-    // ----------------------------------------------------------
-
-    if (editingIndex != null) {
-      setState(() {
-        messages[editingIndex!]['message'] =
-            message;
-
-        editingIndex = null;
-      });
-
-      messageController.clear();
-      return;
-    }
-
-    // ----------------------------------------------------------
-    // SEND NEW MESSAGE
-    // ----------------------------------------------------------
-
-    final int newMessageIndex =
-        messages.length;
-
-    setState(() {
-      messages.add({
-        'message': message,
-        'isMe': true,
-        'time': 'Now',
-        'status': 'sent',
-        'replyTo': replyingTo,
-      });
-
-      replyingTo = null;
-    });
-
-    messageController.clear();
-
-    scrollToBottom();
-
-    // ----------------------------------------------------------
-    // STEP 1 → SINGLE TICK
-    // ----------------------------------------------------------
-
-    Future.delayed(
-      const Duration(milliseconds: 700),
-      () {
-        if (!mounted) {
-          return;
-        }
-
-        setState(() {
-          if (newMessageIndex <
-              messages.length) {
-            messages[newMessageIndex]['status'] =
-                'delivered';
-          }
-        });
-
-        // ------------------------------------------------------
-        // STEP 2 → DOUBLE TICK + TYPING
-        // ------------------------------------------------------
-
-        Future.delayed(
-          const Duration(milliseconds: 500),
-          () {
-            if (!mounted) {
-              return;
-            }
-
-            setState(() {
-              if (newMessageIndex <
-                  messages.length) {
-                messages[newMessageIndex]['status'] =
-                    'read';
-              }
-
-              isTyping = true;
-            });
-
-            scrollToBottom();
-
-            // --------------------------------------------------
-            // STEP 3 → AUTO REPLY
-            // --------------------------------------------------
-
-            generateAutoReply(message);
-          },
-        );
-      },
-    );
-  }
-
-  // ------------------------------------------------------------
-  // SMART AUTO REPLY
-  // ------------------------------------------------------------
-
-  void generateAutoReply(String message) {
-    final String text =
-        message.toLowerCase();
-
-    String reply;
-
-    if (text.contains('hi') ||
-        text.contains('hello') ||
-        text.contains('hey')) {
-      reply = 'Hey! 😊 How are you?';
-    } else if (text.contains('how are you') ||
-        text.contains('how r u')) {
-      reply =
-          'I am good! What about you? 😊';
-    } else if (text.contains('good morning')) {
-      reply =
-          'Good morning! Have a great day 😊';
-    } else if (text.contains('good night')) {
-      reply =
-          'Good night! Sleep well 😴';
-    } else if (text.contains('where are you') ||
-        text.contains('where r u')) {
-      reply =
-          'I am nearby. What\'s up?';
-    } else if (text.contains('are you coming') ||
-        text.contains('coming')) {
-      reply =
-          'Yes, I will be there soon.';
-    } else if (text.contains('college') ||
-        text.contains('class')) {
-      reply =
-          'Yes, I will be there for the class.';
-    } else if (text.contains('assignment')) {
-      reply =
-          'Not yet 😅 I am still working on it.';
-    } else if (text.contains('project')) {
-      reply =
-          'Sure! Let\'s discuss the project.';
-    } else if (text.contains('help')) {
-      reply =
-          'Sure! Tell me what you need.';
-    } else if (text.contains('thank')) {
-      reply =
-          'You\'re welcome! 😊';
-    } else if (text.contains('sorry')) {
-      reply =
-          'It\'s okay, no problem! 😊';
-    } else if (text.contains('bye')) {
-      reply =
-          'Okay, bye! Talk to you later 👋';
-    } else if (text.contains('nice') ||
-        text.contains('great') ||
-        text.contains('awesome')) {
-      reply =
-          'Yes! That sounds great 😄';
-    } else if (text.contains('?')) {
-      reply =
-          'Hmm, let me think about that 🤔';
-    } else {
-      reply = getGeneralReply();
-    }
-
-    Future.delayed(
-      const Duration(seconds: 2),
-      () {
-        if (!mounted) {
-          return;
-        }
-
-        setState(() {
-          isTyping = false;
-
-          messages.add({
-            'message': reply,
-            'isMe': false,
-            'time': 'Now',
-            'status': 'read',
-          });
-        });
-
-        scrollToBottom();
-      },
-    );
-  }
-
-  // ------------------------------------------------------------
-  // GENERAL REPLY
-  // ------------------------------------------------------------
-
-  String getGeneralReply() {
-    final List<String> replies = [
-      'Got it 👍',
-      'Okay, sounds good!',
-      'Alright 😊',
-      'Sure!',
-      'Okay, I understand.',
-      'That sounds interesting!',
-      'Yes, absolutely.',
-      'Hmm, okay 😄',
-    ];
-
-    final int index =
-        DateTime.now().millisecondsSinceEpoch %
-            replies.length;
-
-    return replies[index];
-  }
-
-  // ------------------------------------------------------------
-  // SCROLL TO BOTTOM
-  // ------------------------------------------------------------
-
-  void scrollToBottom() {
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) {
-        if (!scrollController.hasClients) {
-          return;
-        }
-
-        scrollController.animateTo(
-          scrollController.position.maxScrollExtent,
-          duration:
-              const Duration(milliseconds: 300),
-          curve: Curves.easeOut,
-        );
-      },
-    );
-  }
-
-  // ------------------------------------------------------------
-  // MESSAGE OPTIONS
-  // ------------------------------------------------------------
-
-  void showMessageOptions(int index) {
-    final bool isMyMessage =
-        messages[index]['isMe'];
+    if (deleted) return;
 
     showModalBottomSheet(
       context: context,
@@ -461,89 +265,52 @@ class _ChatScreenState extends State<ChatScreen> {
             mainAxisSize: MainAxisSize.min,
             children: [
               ListTile(
-                leading:
-                    const Icon(Icons.reply),
-                title:
-                    const Text('Reply'),
+                leading: const Icon(Icons.reply),
+                title: const Text('Reply'),
                 onTap: () {
                   setState(() {
-                    replyingTo =
-                        messages[index]['message'];
-
-                    editingIndex = null;
+                    replyingTo = text;
+                    replyingToId = doc.id;
+                    editingDoc = null;
                   });
-
                   Navigator.pop(context);
                 },
               ),
-
               ListTile(
-                leading:
-                    const Icon(Icons.copy),
-                title:
-                    const Text('Copy'),
+                leading: const Icon(Icons.copy),
+                title: const Text('Copy'),
                 onTap: () {
-                  Clipboard.setData(
-                    ClipboardData(
-                      text:
-                          messages[index]['message'],
-                    ),
-                  );
-
+                  Clipboard.setData(ClipboardData(text: text));
                   Navigator.pop(context);
-
-                  ScaffoldMessenger.of(context)
-                      .showSnackBar(
-                    const SnackBar(
-                      content:
-                          Text('Message copied'),
-                    ),
-                  );
+                  showMessage('Message copied');
                 },
               ),
-
-              if (isMyMessage)
+              if (isMine)
                 ListTile(
-                  leading:
-                      const Icon(Icons.edit),
-                  title:
-                      const Text('Edit'),
+                  leading: const Icon(Icons.edit),
+                  title: const Text('Edit'),
                   onTap: () {
                     Navigator.pop(context);
-
                     setState(() {
-                      editingIndex = index;
+                      editingDoc = doc;
                       replyingTo = null;
-
-                      messageController.text =
-                          messages[index]['message'];
+                      replyingToId = null;
+                      messageController.text = text;
                     });
-
-                    messageController.selection =
-                        TextSelection.fromPosition(
-                      TextPosition(
-                        offset:
-                            messageController.text.length,
-                      ),
+                    messageController.selection = TextSelection.fromPosition(
+                      TextPosition(offset: messageController.text.length),
                     );
                   },
                 ),
-
-              ListTile(
-                leading:
-                    const Icon(
-                  Icons.delete,
-                  color: Colors.red,
+              if (isMine)
+                ListTile(
+                  leading: const Icon(Icons.delete, color: Colors.red),
+                  title: const Text('Delete'),
+                  onTap: () {
+                    Navigator.pop(context);
+                    confirmDelete(doc);
+                  },
                 ),
-                title:
-                    const Text('Delete'),
-                onTap: () {
-                  Navigator.pop(context);
-
-                  confirmDeleteMessage(index);
-                },
-              ),
-
               const SizedBox(height: 8),
             ],
           ),
@@ -552,49 +319,31 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  // ------------------------------------------------------------
-  // DELETE MESSAGE
-  // ------------------------------------------------------------
-
-  void confirmDeleteMessage(int index) {
+  void confirmDelete(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
     showDialog(
       context: context,
       builder: (context) {
         return AlertDialog(
-          title:
-              const Text('Delete message?'),
-          content:
-              const Text(
-            'Are you sure you want to delete this message?',
-          ),
+          title: const Text('Delete message?'),
+          content: const Text('Are you sure you want to delete this message?'),
           actions: [
             TextButton(
-              onPressed: () {
-                Navigator.pop(context);
-              },
-              child:
-                  const Text('Cancel'),
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
             ),
             TextButton(
-              onPressed: () {
-                setState(() {
-                  messages.removeAt(index);
-
-                  if (editingIndex == index) {
-                    editingIndex = null;
-                    messageController.clear();
-                  }
-                });
-
+              onPressed: () async {
                 Navigator.pop(context);
+                try {
+                  await doc.reference.update({
+                    'text': 'This message was deleted',
+                    'deleted': true,
+                  });
+                } on FirebaseException catch (e) {
+                  if (mounted) showMessage('Could not delete: ${e.code}');
+                }
               },
-              child:
-                  const Text(
-                'Delete',
-                style: TextStyle(
-                  color: Colors.red,
-                ),
-              ),
+              child: const Text('Delete', style: TextStyle(color: Colors.red)),
             ),
           ],
         );
@@ -602,9 +351,7 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  // ------------------------------------------------------------
-  // ATTACHMENT MENU
-  // ------------------------------------------------------------
+  // ---------------- ATTACHMENTS / EMOJI ----------------
 
   void showAttachmentMenu() {
     showModalBottomSheet(
@@ -612,45 +359,22 @@ class _ChatScreenState extends State<ChatScreen> {
       builder: (context) {
         return SafeArea(
           child: Padding(
-            padding:
-                const EdgeInsets.all(20),
+            padding: const EdgeInsets.all(20),
             child: Column(
-              mainAxisSize:
-                  MainAxisSize.min,
+              mainAxisSize: MainAxisSize.min,
               children: [
-                const Text(
-                  'Send Attachment',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight:
-                        FontWeight.bold,
-                  ),
-                ),
-
+                const Text('Send Attachment',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
                 const SizedBox(height: 20),
-
                 Row(
-                  mainAxisAlignment:
-                      MainAxisAlignment
-                          .spaceEvenly,
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: [
+                    attachmentOption(icon: Icons.camera_alt, label: 'Camera'),
+                    attachmentOption(icon: Icons.photo, label: 'Gallery'),
                     attachmentOption(
-                      icon:
-                          Icons.camera_alt,
-                      label: 'Camera',
-                    ),
-                    attachmentOption(
-                      icon: Icons.photo,
-                      label: 'Gallery',
-                    ),
-                    attachmentOption(
-                      icon: Icons
-                          .insert_drive_file,
-                      label: 'Document',
-                    ),
+                        icon: Icons.insert_drive_file, label: 'Document'),
                   ],
                 ),
-
                 const SizedBox(height: 20),
               ],
             ),
@@ -660,29 +384,15 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  Widget attachmentOption({
-    required IconData icon,
-    required String label,
-  }) {
+  Widget attachmentOption({required IconData icon, required String label}) {
     return GestureDetector(
       onTap: () {
         Navigator.pop(context);
-
-        ScaffoldMessenger.of(context)
-            .showSnackBar(
-          SnackBar(
-            content: Text(
-              '$label option selected',
-            ),
-          ),
-        );
+        showMessage('$label sharing will be added later');
       },
       child: Column(
         children: [
-          CircleAvatar(
-            radius: 28,
-            child: Icon(icon),
-          ),
+          CircleAvatar(radius: 28, child: Icon(icon)),
           const SizedBox(height: 8),
           Text(label),
         ],
@@ -690,37 +400,21 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  // ------------------------------------------------------------
-  // EMOJI
-  // ------------------------------------------------------------
-
   void showEmojiMessage() {
     messageController.text += '😊';
-
-    messageController.selection =
-        TextSelection.fromPosition(
-      TextPosition(
-        offset:
-            messageController.text.length,
-      ),
+    messageController.selection = TextSelection.fromPosition(
+      TextPosition(offset: messageController.text.length),
     );
   }
-
-  // ------------------------------------------------------------
-  // CANCEL REPLY / EDIT
-  // ------------------------------------------------------------
 
   void cancelCurrentAction() {
     setState(() {
       replyingTo = null;
-      editingIndex = null;
+      replyingToId = null;
+      editingDoc = null;
       messageController.clear();
     });
   }
-
-  // ------------------------------------------------------------
-  // DISPOSE
-  // ------------------------------------------------------------
 
   @override
   void dispose() {
@@ -729,542 +423,323 @@ class _ChatScreenState extends State<ChatScreen> {
     super.dispose();
   }
 
-  // ------------------------------------------------------------
-  // BUILD
-  // ------------------------------------------------------------
+  // ---------------- BUILD ----------------
+
+  Widget buildStatus(bool isRead) {
+    return Icon(
+      isRead ? Icons.done_all : Icons.done,
+      size: 15,
+      color: isRead ? Colors.lightBlueAccent : Colors.white70,
+    );
+  }
+
+  Widget buildBubble(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
+    final data = doc.data();
+    final bool isMe = data['senderId'] == me!.uid;
+    final String text = (data['text'] ?? '').toString();
+    final String? replyText = data['replyToText'] as String?;
+    final bool deleted = data['deleted'] == true;
+    final bool edited = data['edited'] == true;
+    final bool isRead = data['isRead'] == true;
+    final scheme = Theme.of(context).colorScheme;
+
+    return Align(
+      alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
+      child: GestureDetector(
+        onLongPress: () => showMessageOptions(doc),
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          constraints: const BoxConstraints(maxWidth: 300),
+          decoration: BoxDecoration(
+            color: isMe ? scheme.primary : scheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(18),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              if (replyText != null && replyText.isNotEmpty)
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: isMe
+                        ? Colors.white.withOpacity(0.15)
+                        : Colors.grey.withOpacity(0.15),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 3,
+                        height: 35,
+                        decoration: BoxDecoration(
+                          color: isMe ? Colors.white : scheme.primary,
+                          borderRadius: BorderRadius.circular(5),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          replyText,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: isMe ? Colors.white70 : Colors.grey,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  text,
+                  style: TextStyle(
+                    color: isMe ? Colors.white : null,
+                    fontSize: 15,
+                    fontStyle: deleted ? FontStyle.italic : FontStyle.normal,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 4),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (edited && !deleted)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: Text(
+                        'edited',
+                        style: TextStyle(
+                          color: isMe ? Colors.white70 : Colors.grey,
+                          fontSize: 10,
+                        ),
+                      ),
+                    ),
+                  Text(
+                    formatTime(data['timestamp'] as Timestamp?),
+                    style: TextStyle(
+                      color: isMe ? Colors.white70 : Colors.grey,
+                      fontSize: 10,
+                    ),
+                  ),
+                  if (isMe) ...[
+                    const SizedBox(width: 4),
+                    buildStatus(isRead),
+                  ],
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget buildMessages() {
+    if (!isReal) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Text(
+            'This is a sample contact. Open a real user from the People tab to chat.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.grey),
+          ),
+        ),
+      );
+    }
+
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: chatRef
+          .collection('messages')
+          .orderBy('timestamp')
+          .snapshots(),
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return const Center(child: Text('Could not load messages'));
+        }
+        if (!snapshot.hasData) {
+          return const Center(child: CircularProgressIndicator());
+        }
+
+        final docs = snapshot.data!.docs;
+
+        if (docs.isEmpty) {
+          return const Center(
+            child: Text(
+              'No messages yet. Say hi! 👋',
+              style: TextStyle(color: Colors.grey),
+            ),
+          );
+        }
+
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) markMessagesRead(docs);
+        });
+
+        if (docs.length != lastCount) {
+          lastCount = docs.length;
+          scrollToBottom();
+        }
+
+        return ListView.builder(
+          controller: scrollController,
+          padding: const EdgeInsets.all(16),
+          itemCount: docs.length,
+          itemBuilder: (context, index) => buildBubble(docs[index]),
+        );
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
+    final bool editing = editingDoc != null;
+
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 0,
-
         title: Row(
           children: [
-            const CircleAvatar(
-              child: Icon(Icons.person),
+            CircleAvatar(
+              child: Text(
+                widget.userName.isEmpty
+                    ? '?'
+                    : widget.userName[0].toUpperCase(),
+              ),
             ),
-
             const SizedBox(width: 12),
-
             Expanded(
               child: Column(
-                crossAxisAlignment:
-                    CrossAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
                     widget.userName,
-                    style:
-                        const TextStyle(
+                    style: const TextStyle(
                       fontSize: 17,
-                      fontWeight:
-                          FontWeight.bold,
+                      fontWeight: FontWeight.bold,
                     ),
                   ),
-
-                  Text(
-                    isTyping
-                        ? 'typing...'
-                        : 'Online',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: isTyping
-                          ? Theme.of(context)
-                              .colorScheme
-                              .primary
-                          : null,
+                  if (isReal)
+                    StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                      stream: FirebaseFirestore.instance
+                          .collection('users')
+                          .doc(widget.otherUid)
+                          .snapshots(),
+                      builder: (context, snap) {
+                        return Text(
+                          PresenceService.statusText(snap.data?.data()),
+                          style: const TextStyle(fontSize: 12),
+                        );
+                      },
                     ),
-                  ),
                 ],
               ),
             ),
-
-            // Voice Call
             IconButton(
               tooltip: 'Voice Call',
               onPressed: startVoiceCall,
-              icon: const Icon(
-                Icons.call,
-              ),
+              icon: const Icon(Icons.call),
             ),
-
-            // Video Call
             IconButton(
               tooltip: 'Video Call',
               onPressed: startVideoCall,
-              icon: const Icon(
-                Icons.videocam,
-              ),
+              icon: const Icon(Icons.videocam),
             ),
           ],
         ),
       ),
-
       body: Column(
         children: [
-          // ----------------------------------------------------
-          // MESSAGES
-          // ----------------------------------------------------
+          Expanded(child: buildMessages()),
 
-          Expanded(
-            child: ListView.builder(
-              controller:
-                  scrollController,
-              padding:
-                  const EdgeInsets.all(16),
-              itemCount:
-                  messages.length,
-              itemBuilder:
-                  (context, index) {
-                final message =
-                    messages[index];
-
-                final bool isMe =
-                    message['isMe'];
-
-                final String messageText =
-                    message['message'];
-
-                final String? replyText =
-                    message['replyTo'];
-
-                return Align(
-                  alignment: isMe
-                      ? Alignment.centerRight
-                      : Alignment.centerLeft,
-                  child:
-                      GestureDetector(
-                    onLongPress: () {
-                      showMessageOptions(
-                          index);
-                    },
-                    child: Container(
-                      margin:
-                          const EdgeInsets.only(
-                        bottom: 10,
-                      ),
-                      padding:
-                          const EdgeInsets
-                              .symmetric(
-                        horizontal: 14,
-                        vertical: 10,
-                      ),
-                      constraints:
-                          const BoxConstraints(
-                        maxWidth: 300,
-                      ),
-                      decoration:
-                          BoxDecoration(
-                        color: isMe
-                            ? Theme.of(
-                                context,
-                              )
-                                .colorScheme
-                                .primary
-                            : Theme.of(
-                                context,
-                              )
-                                .colorScheme
-                                .surfaceContainerHighest,
-                        borderRadius:
-                            BorderRadius.circular(
-                          18,
-                        ),
-                      ),
-                      child: Column(
-                        crossAxisAlignment:
-                            CrossAxisAlignment
-                                .end,
-                        children: [
-                          if (replyText != null)
-                            Container(
-                              width:
-                                  double.infinity,
-                              margin:
-                                  const EdgeInsets
-                                      .only(
-                                bottom: 8,
-                              ),
-                              padding:
-                                  const EdgeInsets
-                                      .all(8),
-                              decoration:
-                                  BoxDecoration(
-                                color: isMe
-                                    ? Colors.white
-                                        .withOpacity(
-                                        0.15,
-                                      )
-                                    : Colors.grey
-                                        .withOpacity(
-                                        0.15,
-                                      ),
-                                borderRadius:
-                                    BorderRadius
-                                        .circular(
-                                  10,
-                                ),
-                              ),
-                              child: Row(
-                                children: [
-                                  Container(
-                                    width: 3,
-                                    height: 35,
-                                    decoration:
-                                        BoxDecoration(
-                                      color: isMe
-                                          ? Colors
-                                              .white
-                                          : Theme.of(
-                                              context,
-                                            )
-                                              .colorScheme
-                                              .primary,
-                                      borderRadius:
-                                          BorderRadius
-                                              .circular(
-                                        5,
-                                      ),
-                                    ),
-                                  ),
-
-                                  const SizedBox(
-                                    width: 8,
-                                  ),
-
-                                  Expanded(
-                                    child:
-                                        Text(
-                                      replyText,
-                                      maxLines:
-                                          2,
-                                      overflow:
-                                          TextOverflow
-                                              .ellipsis,
-                                      style:
-                                          TextStyle(
-                                        color: isMe
-                                            ? Colors
-                                                .white70
-                                            : Colors
-                                                .grey,
-                                        fontSize:
-                                            12,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-
-                          Align(
-                            alignment:
-                                Alignment
-                                    .centerLeft,
-                            child: Text(
-                              messageText,
-                              style:
-                                  TextStyle(
-                                color: isMe
-                                    ? Colors
-                                        .white
-                                    : null,
-                                fontSize: 15,
-                              ),
-                            ),
-                          ),
-
-                          const SizedBox(
-                              height: 4),
-
-                          Row(
-                            mainAxisSize:
-                                MainAxisSize.min,
-                            children: [
-                              Text(
-                                message['time'],
-                                style:
-                                    TextStyle(
-                                  color: isMe
-                                      ? Colors
-                                          .white70
-                                      : Colors
-                                          .grey,
-                                  fontSize: 10,
-                                ),
-                              ),
-
-                              if (isMe) ...[
-                                const SizedBox(
-                                    width: 4),
-
-                                buildMessageStatus(
-                                  message[
-                                      'status'],
-                                ),
-                              ],
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
-
-          // ----------------------------------------------------
-          // TYPING INDICATOR
-          // ----------------------------------------------------
-
-          if (isTyping)
+          // Reply / edit preview
+          if (replyingTo != null || editing)
             Container(
-              width:
-                  double.infinity,
-              padding:
-                  const EdgeInsets.only(
-                left: 20,
-                bottom: 6,
-              ),
-              child: Text(
-                '${widget.userName} is typing...',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Colors
-                      .grey
-                      .shade600,
-                  fontStyle:
-                      FontStyle.italic,
-                ),
-              ),
-            ),
-
-          // ----------------------------------------------------
-          // REPLY / EDIT PREVIEW
-          // ----------------------------------------------------
-
-          if (replyingTo != null ||
-              editingIndex != null)
-            Container(
-              width:
-                  double.infinity,
-              padding:
-                  const EdgeInsets
-                      .symmetric(
-                horizontal: 16,
-                vertical: 10,
-              ),
-              decoration:
-                  BoxDecoration(
-                color: Theme.of(context)
-                    .colorScheme
-                    .surfaceContainerHighest,
-                border:
-                    Border(
-                  top: BorderSide(
-                    color: Colors
-                        .grey
-                        .shade300,
-                  ),
-                ),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                border: Border(top: BorderSide(color: Colors.grey.shade300)),
               ),
               child: Row(
                 children: [
-                  Icon(
-                    editingIndex !=
-                            null
-                        ? Icons.edit
-                        : Icons.reply,
-                    size: 20,
-                  ),
-
-                  const SizedBox(
-                      width: 10),
-
+                  Icon(editing ? Icons.edit : Icons.reply, size: 20),
+                  const SizedBox(width: 10),
                   Expanded(
                     child: Column(
-                      crossAxisAlignment:
-                          CrossAxisAlignment
-                              .start,
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          editingIndex !=
-                                  null
-                              ? 'Editing message'
-                              : 'Replying to',
-                          style:
-                              const TextStyle(
-                            fontWeight:
-                                FontWeight
-                                    .bold,
+                          editing ? 'Editing message' : 'Replying to',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
                             fontSize: 12,
                           ),
                         ),
-
-                        if (replyingTo !=
-                            null)
-                          Text(
-                            replyingTo!,
-                            maxLines: 1,
-                            overflow:
-                                TextOverflow
-                                    .ellipsis,
-                            style:
-                                const TextStyle(
-                              fontSize: 12,
-                            ),
-                          ),
-
-                        if (editingIndex !=
-                            null)
-                          Text(
-                            messages[
-                                    editingIndex!]
-                                ['message'],
-                            maxLines: 1,
-                            overflow:
-                                TextOverflow
-                                    .ellipsis,
-                            style:
-                                const TextStyle(
-                              fontSize: 12,
-                            ),
-                          ),
+                        Text(
+                          editing
+                              ? (editingDoc!.data()?['text'] ?? '').toString()
+                              : (replyingTo ?? ''),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12),
+                        ),
                       ],
                     ),
                   ),
-
                   IconButton(
-                    onPressed:
-                        cancelCurrentAction,
-                    icon:
-                        const Icon(
-                      Icons.close,
-                    ),
+                    onPressed: cancelCurrentAction,
+                    icon: const Icon(Icons.close),
                   ),
                 ],
               ),
             ),
 
-          // ----------------------------------------------------
-          // INPUT AREA
-          // ----------------------------------------------------
-
+          // Input area
           Container(
-            padding:
-                const EdgeInsets.fromLTRB(
-              8,
-              8,
-              8,
-              8,
-            ),
+            padding: const EdgeInsets.all(8),
             child: Row(
               children: [
                 IconButton(
-                  onPressed:
-                      showAttachmentMenu,
-                  icon:
-                      const Icon(
-                    Icons.attach_file,
-                  ),
+                  onPressed: showAttachmentMenu,
+                  icon: const Icon(Icons.attach_file),
                 ),
-
                 Expanded(
                   child: TextField(
-                    controller:
-                        messageController,
-                    textInputAction:
-                        TextInputAction
-                            .send,
-                    onSubmitted: (_) {
-                      sendMessage();
-                    },
-                    decoration:
-                        InputDecoration(
-                      hintText:
-                          editingIndex !=
-                                  null
-                              ? 'Edit message...'
-                              : 'Type a message...',
-
-                      prefixIcon:
-                          IconButton(
-                        onPressed:
-                            showEmojiMessage,
-                        icon:
-                            const Icon(
-                          Icons
-                              .emoji_emotions_outlined,
-                        ),
+                    controller: messageController,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => sendMessage(),
+                    decoration: InputDecoration(
+                      hintText: editing ? 'Edit message...' : 'Type a message...',
+                      prefixIcon: IconButton(
+                        onPressed: showEmojiMessage,
+                        icon: const Icon(Icons.emoji_emotions_outlined),
                       ),
-
-                      border:
-                          OutlineInputBorder(
-                        borderRadius:
-                            BorderRadius
-                                .circular(
-                          25,
-                        ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(25),
                       ),
-
                       contentPadding:
-                          const EdgeInsets
-                              .symmetric(
-                        horizontal: 15,
-                      ),
+                          const EdgeInsets.symmetric(horizontal: 15),
                     ),
                   ),
                 ),
-
-                const SizedBox(
-                    width: 8),
-
+                const SizedBox(width: 8),
                 FloatingActionButton(
                   mini: true,
-                  onPressed:
-                      sendMessage,
-                  child: Icon(
-                    editingIndex !=
-                            null
-                        ? Icons.check
-                        : Icons.send,
-                  ),
+                  onPressed: sendMessage,
+                  child: Icon(editing ? Icons.check : Icons.send),
                 ),
               ],
             ),
           ),
         ],
       ),
-    );
-  }
-
-  // ------------------------------------------------------------
-  // MESSAGE STATUS ICON
-  // ------------------------------------------------------------
-
-  Widget buildMessageStatus(
-      String? status) {
-    if (status == 'sent') {
-      return const Icon(
-        Icons.done,
-        size: 15,
-        color: Colors.white70,
-      );
-    }
-
-    if (status == 'delivered') {
-      return const Icon(
-        Icons.done_all,
-        size: 15,
-        color: Colors.white70,
-      );
-    }
-
-    return const Icon(
-      Icons.done_all,
-      size: 15,
-      color: Colors.lightBlueAccent,
     );
   }
 }
